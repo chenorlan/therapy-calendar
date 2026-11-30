@@ -1,4 +1,4 @@
-const APP_VERSION = '44';
+const APP_VERSION = '45';
 /* יומן הטיפולים – גרסת אנדרואיד (אפליקציית רשת).
    כל הנתונים נשמרים ב-Google Calendar, באותם שדות שאפליקציית Windows משתמשת בהם,
    ולכן שתי האפליקציות מסונכרנות. */
@@ -284,7 +284,75 @@ async function morningSearchClients(env, name) {
   if (DEMO) { await new Promise(r => setTimeout(r, 200)); return name.includes(' ') ? [{ id: 'C1', name, emails: ['parent@example.com'] }] : []; }
   const res = await morningCall(env, 'POST', '/clients/search', { name: (name || '').trim(), active: true, page: 1, pageSize: 25 }, await morningToken(env));
   const items = Array.isArray(res) ? res : (res.items || []);
-  return items.filter(c => c.id).map(c => ({ id: c.id, name: c.name || '', emails: (c.emails || []).filter(Boolean) }));
+  return items.filter(c => c.id).map(c => ({ id: c.id, name: c.name || '', emails: (c.emails || []).filter(Boolean), taxId: String(c.taxId || '') }));
+}
+function validTaxId(v) {
+  // ת״ז ישראלית: עד 9 ספרות עם ספרת ביקורת – זהה ל-Windows
+  v = String(v || '').replace(/\D/g, '');
+  if (!v || v.length > 9) return false;
+  v = v.padStart(9, '0'); let sum = 0;
+  for (let i = 0; i < 9; i++) { const d = Number(v[i]) * (i % 2 + 1); sum += d > 9 ? d - 9 : d; }
+  return sum % 10 === 0;
+}
+const cleanTaxId = v => String(v || '').replace(/\D/g, '');
+const clientTaxId = name => cleanTaxId(clientInfo(name).tax_id);
+async function morningCreateClient(env, { name, emails = [], taxId = '', phone = '', contactPerson = '' }) {
+  // יצירת איש קשר חדש ב-Morning – זהה ל-Windows
+  if (DEMO) { await new Promise(r => setTimeout(r, 300)); return { id: 'NEW' + Date.now(), name, emails, taxId }; }
+  const body = { name, active: true, emails };
+  if (taxId) body.taxId = taxId;
+  if (phone) { body.phone = phone; body.mobile = phone; }
+  if (contactPerson) body.contactPerson = contactPerson;
+  const res = await morningCall(env, 'POST', '/clients', body, await morningToken(env));
+  if (!res || !res.id) throw new Error('Morning לא החזירו מזהה לאיש הקשר החדש.');
+  return { id: res.id, name: res.name || name, emails: (res.emails || emails).filter(Boolean), taxId: String(res.taxId || taxId || '') };
+}
+async function updateClientInfo(name, fn) {
+  const st = JSON.parse(JSON.stringify(S.settings)); st.clients = st.clients || {};
+  const info = st.clients[name] = st.clients[name] || {};
+  fn(info); await saveSettings(st);
+}
+function showMorningContact(name, back = null) {
+  // איש קשר ב-Morning למטופל/ת: שם הילד/ה, ת״ז של הילד/ה, מייל וטלפון ההורה – זהה ל-Windows
+  const done = back || (() => showClientFile(name)), again = () => showMorningContact(name, back);
+  if (!morningReady()) { showMorningSettings(again); return; }
+  const m = morningCfg(), info = clientInfo(name), linked = info.morning_client || {};
+  const sh = openSheet(`<h3 style="margin:4px 0 6px">👤 איש קשר ב-Morning – ${esc(name)}</h3>
+    <p class="note">${linked.id ? `✓ ${esc(name)} כבר מקושר/ת לאיש הקשר „${esc(linked.name || name)}” ב-Morning. אפשר ליצור במקומו איש קשר חדש.` : 'איש הקשר יישמר ב-Morning, וכל הקבלות של המטופל/ת ייצאו עליו (והמייל יישלח אליו אוטומטית).'}</p>
+    <div class="field"><label>שם (כפי שיופיע על הקבלה)</label><input type="text" id="mcName" value="${esc(name)}"></div>
+    <div class="field"><label>ת״ז של המטופל/ת</label><input type="text" inputmode="numeric" dir="ltr" id="mcTax" maxlength="9" value="${esc(clientTaxId(name))}" placeholder="9 ספרות"></div>
+    <div class="field"><label>מייל לשליחת הקבלות</label><input type="email" dir="ltr" id="mcEmails" value="${esc(clientEmails(name).join(', '))}" placeholder="של ההורה"></div>
+    <div class="field"><label>טלפון הורה</label><input type="tel" dir="ltr" id="mcPhone" value="${esc(clientPhone(name))}"></div>
+    <div class="field"><label>איש קשר (שם ההורה, לא חובה)</label><input type="text" id="mcPerson" value="${esc((info.payers || [])[0] || '')}"></div>
+    <p class="err" id="mcErr"></p>
+    <div class="actions"><button class="btn primary" id="mcGo">יצירה ב-Morning</button><button class="btn" id="mcBack">ביטול</button></div>`);
+  $('#mcBack', sh).onclick = done;
+  $('#mcGo', sh).onclick = async () => {
+    const err = t => { $('#mcErr', sh).textContent = t; };
+    const cname = $('#mcName', sh).value.trim(), tax = cleanTaxId($('#mcTax', sh).value), phone = $('#mcPhone', sh).value.trim(), person = $('#mcPerson', sh).value.trim();
+    const [emails, bad] = parseEmails($('#mcEmails', sh).value);
+    if (!cname) return err('יש למלא שם.');
+    if ($('#mcTax', sh).value.trim() && !validTaxId(tax)) return err('מספר תעודת הזהות לא תקין (בודקים את 9 הספרות, כולל ספרת הביקורת).');
+    if (bad.length) return err(`המייל לא תקין: ${bad.join(', ')}`);
+    // שומרים קודם את הפרטים אצלנו – גם אם Morning ייכשל
+    await updateClientInfo(name, i => { if (tax) i.tax_id = tax; else delete i.tax_id; if (emails.length) i.emails = emails; if (phone) i.parent_phone = phone; });
+    progressSheet('בודק ב-Morning אם איש הקשר כבר קיים…');
+    try {
+      const found = await morningSearchClients(m.env, cname);
+      const same = (tax && found.find(c => cleanTaxId(c.taxId) === tax)) || found.find(c => normName(c.name) === normName(cname) && (!tax || !c.taxId));
+      let contact = null;
+      if (same && same.id !== linked.id) {
+        const use = await choose('איש קשר קיים', `ב-Morning כבר יש איש קשר „${same.name}”${same.taxId ? ' (ת״ז ' + same.taxId + ')' : ''}${same.emails.length ? ' · ' + same.emails.join(', ') : ''}.\n\nלקשר אותו ל${name} במקום ליצור חדש?`,
+          [{ label: 'כן, לקשר את הקיים', value: 'link', cls: 'primary' }, { label: 'ליצור בכל זאת איש קשר חדש', value: 'new' }]);
+        if (!use) { again(); return; }
+        if (use === 'link') contact = same;
+      }
+      const created = !contact;
+      if (created) { progressSheet('יוצר איש קשר ב-Morning…'); contact = await morningCreateClient(m.env, { name: cname, emails, taxId: tax, phone, contactPerson: person }); }
+      await linkMorningContact(name, contact);
+      alertSheet('Morning', `✓ איש הקשר „${contact.name}” ${created ? 'נוצר ב-Morning וקושר' : 'קושר'} ל${name}.\nמעכשיו הקבלות של ${name} ייצאו עליו${(contact.emails || []).length ? ' ויישלחו ל-' + contact.emails.join(', ') : ''}.`, done);
+    } catch (e) { alertSheet('לא הצלחתי ליצור איש קשר', e.message, again); }
+  };
 }
 function pickMorningContact(contacts, ...names) {
   // לפי סדר השמות: קודם שם המטופל/ת (הילד/ה – להורה יכולים להיות כמה ילדים), ואז שם המשלם – זהה ל-Windows
@@ -321,13 +389,13 @@ const sessionAmount = ev => payAmount(ev) || evPrice(ev);
 const receiptDatesText = ss => ss.map(e => evTimes(e).s).sort((a, b) => a - b).map(dmy).join(', ');
 const renderReceiptText = (tpl, ss, name) => String(tpl || '').replace('{תאריכים}', receiptDatesText(ss)).replace('{מספר_טיפולים}', String(ss.length))
   .replace('{שם_מטופל}', name).replace('{סכום}', fmtMoney(ss.reduce((a, e) => a + (sessionAmount(e) || 0), 0)));
-function morningDocument(ss, { name, emails, send, item, remarks, date, vatIncluded, clientId = null }) {
+function morningDocument(ss, { name, emails, send, item, remarks, date, vatIncluded, clientId = null, taxId = '' }) {
   item = renderItem(item, ss);
   const byPrice = {}, pays = {};
   for (const e of ss) { const a = Math.round(sessionAmount(e) * 100) / 100; byPrice[a] = (byPrice[a] || 0) + 1; }
   for (const e of ss) { const p = props(e), k = (p.pay_method || 'other') + '|' + (p.pay_date || date); pays[k] = Math.round(((pays[k] || 0) + sessionAmount(e)) * 100) / 100; }
   return { type: 320, date, lang: 'he', currency: 'ILS', vatType: 0, rounding: false, signed: true, attachment: !!(send && emails.length),
-    client: clientId ? { id: clientId, name, emails } : { name, emails, add: false },
+    client: clientId ? { id: clientId, name, emails } : { name, emails, add: false, ...(taxId ? { taxId } : {}) },
     income: Object.entries(byPrice).sort((a, b) => a[0] - b[0]).map(([price, n]) => ({ description: item, quantity: n, price: Number(price), currency: 'ILS', vatType: vatIncluded ? 1 : 0 })),
     payment: Object.entries(pays).sort((a, b) => a[0].split('|')[1].localeCompare(b[0].split('|')[1])).map(([k, price]) => { const [m, d] = k.split('|'); return { type: MORNING_PAY[m] || 11, price, currency: 'ILS', date: d }; }),
     remarks };
@@ -2017,6 +2085,8 @@ function showClientFile(name) {
   if (info.phone) facts.push('טלפון: ' + ltr(esc(info.phone)));
   if ((info.emails || []).length) facts.push('מייל: ' + esc(info.emails.join(', ')));
   if ((info.payers || []).length) facts.push('משלמים: ' + esc(info.payers.join(', ')));
+  if (info.tax_id) facts.push('ת״ז: ' + ltr(esc(info.tax_id)));
+  if (feat('morning')) facts.push('איש קשר ב-Morning: ' + ((info.morning_client || {}).id ? '✓ ' + esc(info.morning_client.name || name) : 'עדיין לא'));
   if (loc) facts.push('מיקום: ' + esc(loc));
   if (feat('quota') && quotaStatus(name)) facts.push('מכסה: ' + esc(quotaText(quotaStatus(name))));
   if (feat('debts') && debt) facts.push(`לא שולמו: ${debt.sessions.length} טיפולים${debt.total ? ' · ' + fmtMoney(debt.total) : ''}`);
@@ -2029,7 +2099,7 @@ function showClientFile(name) {
       ${feat('exercises') && p.homework ? `<div class="note">📚 ${esc(p.homework)}</div>` : ''}</div>`; };
   const sh = openSheet(`<h3 style="margin:4px 0 6px">📁 ${esc(name)}</h3>
     <p style="line-height:1.6">${facts.join('<br>')}</p>
-    <div class="seg"><button class="btn" id="cfPhone">📞 טלפון הורה</button>${feat('morning') ? '<button class="btn" id="cfRcpt">🧾 קבלה ב-Morning</button>' : ''}${feat('summary') ? '<button class="btn" id="cfSum">📄 סיכום טיפול (AI)</button>' : ''}${feat('docs') ? '<button class="btn" id="cfDocs">📎 מסמכים</button>' : ''}
+    <div class="seg"><button class="btn" id="cfPhone">📞 טלפון הורה</button>${feat('morning') ? '<button class="btn" id="cfRcpt">🧾 קבלה ב-Morning</button><button class="btn" id="cfMc">👤 איש קשר ב-Morning</button>' : ''}${feat('summary') ? '<button class="btn" id="cfSum">📄 סיכום טיפול (AI)</button>' : ''}${feat('docs') ? '<button class="btn" id="cfDocs">📎 מסמכים</button>' : ''}
       ${feat('debts') && debt ? '<button class="btn" id="cfRem">📨 תזכורת תשלום</button>' : ''}${feat('makeups') && due.length ? '<button class="btn" id="cfMk">↺ קביעת השלמה</button>' : ''}${feat('export') ? '<button class="btn" id="cfPdf">🖨 ייצוא ל-PDF</button>' : ''}</div>
     ${(() => { const up = ss.filter(e => evTimes(e).s > now && attended(e) !== 'no').slice(0, 3);
       return up.length ? `<div class="sec">הטיפולים הקרובים</div>${up.map(row).join('')}` : ''; })()}
@@ -2037,7 +2107,7 @@ function showClientFile(name) {
     <div class="actions"><button class="btn" id="cfClose">סגירה</button></div>`);
   sh.querySelectorAll('[data-open]').forEach(c => c.onclick = () => { const e = allKnown().find(x => x.id === c.dataset.open); if (e) showDetails(e); });
   const on = (id, fn) => { const b = $(id, sh); if (b) b.onclick = fn; };
-  on('#cfSum', () => showSummary(name));
+  on('#cfSum', () => showSummary(name)); on('#cfMc', () => showMorningContact(name));
   on('#cfRcpt', () => showMorningIssue({ client: name, onBack: () => showClientFile(name) }));
   on('#cfPhone', async () => { const t = prompt(`טלפון ההורה של ${name} (לקבלות ולתזכורות בוואטסאפ):`, clientPhone(name)); if (t !== null) { await saveClientPhone(name, t); showClientFile(name); } }); on('#cfDocs', () => showClientDocs(name));
   on('#cfRem', () => showPayReminder(debt, true)); on('#cfPdf', () => exportClient(name)); on('#cfMk', () => scheduleMakeup(due[0]));
@@ -2455,7 +2525,7 @@ function showBulkReceipts(monthIdx = null) {
           let contact = clientInfo(j.name).morning_client || null;
           if (!contact) { try { contact = (await findMorningContact(m.env, j.payer || j.name, j.realPayer))[0]; } catch { contact = null; } }
           const emails = (contact && contact.emails && contact.emails.length) ? contact.emails : clientEmails(j.name);
-          const body = morningDocument(j.ss, { name: (contact && contact.name) || j.payer, emails, send: send && emails.length > 0, item: m.item, remarks: renderReceiptText(m.template || '', j.ss, j.name), date, vatIncluded: m.vat_included, clientId: contact ? contact.id : null });
+          const body = morningDocument(j.ss, { name: (contact && contact.name) || j.payer, emails, send: send && emails.length > 0, item: m.item, remarks: renderReceiptText(m.template || '', j.ss, j.name), date, vatIncluded: m.vat_included, clientId: contact ? contact.id : null, taxId: clientTaxId(j.name) });
           const res = await morningCreate(m.env, body), url = res.url || {};
           const ch = { rcpt_issued: 'yes', rcpt_no: String(res.number || ''), rcpt_date: date, rcpt_doc: String(res.id || ''), rcpt_url: typeof url === 'object' ? (url.he || url.origin || '') : String(url), rcpt_src: 'morning', rcpt_count: j.ss.length > 1 ? String(j.ss.length) : '' };
           for (const e of j.ss) await setStatus(e, ch);
@@ -3004,7 +3074,7 @@ function showMorningIssue({ ev = null, client = null, extra = [], preIds = null,
     ${m.env === 'sandbox' ? '<p class="note" style="background:#FFF1D6;color:#7A4B00;padding:6px 8px;border-radius:8px">סביבת בדיקות: המסמך לא יהיה אמיתי. (אפשר לעבור לפעיל בתפריט ☰ ← Morning)</p>' : ''}
     <div class="field"><label>מטופל/ת</label><select id="miClient">${names.map(n => `<option ${n === name ? 'selected' : ''} value="${esc(n)}">${esc(n)} (${groups[n].length} טיפולים בלי קבלה)</option>`).join('')}</select></div>
     <div class="sec">הטיפולים שייכללו בקבלה (אפשר כמה – קבלה אחת על כולם):</div><div id="miList"></div>
-    <div class="field"><label>איש קשר ב-Morning</label><div class="two"><select id="miContact" style="flex:3"></select><button class="btn" id="miFind" style="flex:1">🔎 חיפוש</button></div><p class="note" id="miCInfo" style="margin:4px 0 0"></p></div>
+    <div class="field"><label>איש קשר ב-Morning</label><div class="two"><select id="miContact" style="flex:3"></select><button class="btn" id="miFind" style="flex:1">🔎 חיפוש</button><button class="btn" id="miNew" style="flex:1">➕ חדש</button></div><p class="note" id="miCInfo" style="margin:4px 0 0"></p></div>
     <div class="field"><label>שם על הקבלה</label><input type="text" id="miName"></div>
     <div class="field"><label class="check"><input type="checkbox" id="miSend" ${m.send_email ? 'checked' : ''}>לשלוח את הקבלה במייל ל:</label><input type="email" dir="ltr" id="miEmails"></div>
     <div class="field"><label>תיאור השירות</label><input type="text" id="miItem" value="${esc(m.item)}"></div>
@@ -3048,6 +3118,7 @@ function showMorningIssue({ ev = null, client = null, extra = [], preIds = null,
   };
   $('#miContact', sh).onchange = contactChosen;
   $('#miFind', sh).onclick = () => search($('#miName', sh).value);
+  $('#miNew', sh).onclick = () => showMorningContact(name, () => showMorningIssue({ ev, client: name, extra, preIds, docDate, onlyIds, onBack }));
   const fill = () => {
     const ss = groups[name], sel = pre && name === title(ev || {}).trim() ? pre : new Set(ss.map(e => e.id));
     $('#miList', sh).innerHTML = ss.map((e, i) => `<label class="radio"><input type="checkbox" data-mi="${i}" ${sel.has(e.id) ? 'checked' : ''}>${sessionLine(e)}</label>`).join('');
@@ -3057,7 +3128,7 @@ function showMorningIssue({ ev = null, client = null, extra = [], preIds = null,
     $('#miEmails', sh).value = clientEmails(name).join(', ');
     setContacts([], null); $('#miCInfo', sh).textContent = '';
     const linked = clientInfo(name).morning_client;
-    if (linked && linked.id) { setContacts([{ ...linked, name: linked.name || name, emails: linked.emails || [] }], linked.id); $('#miCInfo', sh).textContent = '✓ מקושר לאיש הקשר הזה מקבלה קודמת.'; }
+    if (linked && linked.id) { setContacts([{ ...linked, name: linked.name || name, emails: linked.emails || [] }], linked.id); $('#miCInfo', sh).textContent = '✓ מקושר לאיש הקשר הזה ב-Morning.'; }
     else search(name, true, payer);
     upd();
   };
@@ -3080,7 +3151,7 @@ function showMorningIssue({ ev = null, client = null, extra = [], preIds = null,
     busy(true); progressSheet('מפיק קבלה ב-Morning…');
     try {
       const contact = contacts[cid] || null;
-      const body = morningDocument(ss, { name: payer, emails, send, item, remarks, date, vatIncluded: m.vat_included, clientId: contact ? contact.id : null });
+      const body = morningDocument(ss, { name: payer, emails, send, item, remarks, date, vatIncluded: m.vat_included, clientId: contact ? contact.id : null, taxId: clientTaxId(name) });
       const res = await morningCreate(m.env, body);
       const url = res.url || {};
       const ch = { rcpt_issued: 'yes', rcpt_no: String(res.number || ''), rcpt_date: date, rcpt_doc: String(res.id || ''), rcpt_url: typeof url === 'object' ? (url.he || url.origin || '') : String(url), rcpt_src: 'morning', rcpt_count: ss.length > 1 ? String(ss.length) : '' };
@@ -3114,6 +3185,7 @@ function showPrices() {
       <input type="text" data-yi="${i}" placeholder="משלמים (למשל שמות ההורים), מופרדים בפסיק" value="${esc((c.payers || []).join(', '))}" style="margin-top:6px;width:100%;box-sizing:border-box">
       <input type="tel" dir="ltr" data-ppi="${i}" placeholder="טלפון הורה (לוואטסאפ: קבלות, תזכורות)" value="${esc(c.parent_phone || '')}" style="margin-top:6px;width:100%;box-sizing:border-box">
       <input type="tel" dir="ltr" data-phi="${i}" placeholder="טלפון של המטופל/ת (לא חובה)" value="${esc(c.phone || '')}" style="margin-top:6px;width:100%;box-sizing:border-box">
+      <input type="text" inputmode="numeric" dir="ltr" maxlength="9" data-ti="${i}" placeholder="ת״ז של המטופל/ת (לקבלות ב-Morning)" value="${esc(c.tax_id || '')}" style="margin-top:6px;width:100%;box-sizing:border-box">
       <div class="two" style="margin-top:6px"><input type="number" min="1" inputmode="numeric" data-qi="${i}" placeholder="מכסת מפגשים" value="${parseInt(c.quota, 10) || ''}" style="max-width:130px">
         <label style="display:flex;align-items:center;gap:6px;flex:1"><span class="note">מתאריך</span><input type="date" data-qf="${i}" value="${esc(c.quota_from || '')}"></label></div>
       <label class="check"><input type="checkbox" data-ri="${i}" ${c.remind ? 'checked' : ''}>תזכורת במייל יום לפני כל טיפול</label>
@@ -3137,13 +3209,16 @@ function showPrices() {
       if (invite && !emails.length) return err(`כדי לשלוח זימון ל${n} צריך מייל.`);
       const payers = parseNames(sh.querySelector(`[data-yi="${i}"]`).value);
       const parentPhone = sh.querySelector(`[data-ppi="${i}"]`).value.trim();
+      const taxRaw = sh.querySelector(`[data-ti="${i}"]`).value.trim(), tax = cleanTaxId(taxRaw);
+      if (taxRaw && !validTaxId(tax)) return err(`מספר תעודת הזהות של ${n} לא תקין.`);
       const phone = sh.querySelector(`[data-phi="${i}"]`).value.trim(), remind = sh.querySelector(`[data-ri="${i}"]`).checked;
       const quota = sh.querySelector(`[data-qi="${i}"]`).value.trim(), qfrom = sh.querySelector(`[data-qf="${i}"]`).value;
       if (remind && !emails.length) return err(`כדי לשלוח תזכורת ל${n} צריך מייל.`);
       if (quota && !(parseInt(quota, 10) > 0)) return err(`מכסת המפגשים של ${n} צריכה להיות מספר שלם.`);
       delete old.price; delete old.emails; delete old.invite; delete old.payers;
-      delete old.phone; delete old.remind; delete old.quota; delete old.quota_from; delete old.parent_phone;
+      delete old.phone; delete old.remind; delete old.quota; delete old.quota_from; delete old.parent_phone; delete old.tax_id;
       const info = { ...old };
+      if (tax) info.tax_id = tax;
       if (phone) info.phone = phone;
       if (parentPhone) info.parent_phone = parentPhone;
       if (remind) info.remind = true;
@@ -3540,6 +3615,7 @@ function showForm({ start = null, ev = null, mode = 'new', master = null, purpos
     <div class="field"><label>מיקום</label><input type="text" id="fLoc" list="locList" placeholder="בוחרים מהרשימה או כותבים מקום אחר" value="${esc(editing ? ev.location || '' : '')}">${locList()}</div>
     <div class="field" ${isEv ? 'hidden' : ''}><label>מחיר (₪) <span class="note" id="fPriceNote"></span></label><input type="text" inputmode="decimal" dir="ltr" id="fPrice" placeholder="לא חובה"></div>
     <div class="field" ${isEv ? 'hidden' : ''} id="fPhoneBox"><label>טלפון הורה <span class="note">(לקבלות ולתזכורות בוואטסאפ)</span></label><input type="tel" dir="ltr" id="fPhone" placeholder="050-1234567"></div>
+    <div class="field" ${isEv ? 'hidden' : ''} id="fTaxBox"><label>ת״ז של המטופל/ת <span class="note">(לקבלות ב-Morning, לא חובה)</span></label><input type="text" inputmode="numeric" dir="ltr" maxlength="9" id="fTax" placeholder="9 ספרות"></div>
     ${!editing && !isEv ? `<div class="field"><label class="check"><input type="checkbox" id="fInvite">לשלוח זימון ליומן של:</label>
       <input type="email" dir="ltr" id="fEmails" placeholder="מייל של המטופל/ת או ההורה"></div>` : ''}
     ${showRepeat ? `<div class="field"><label>חזרה</label><div class="two" style="align-items:center">
@@ -3574,10 +3650,12 @@ function showForm({ start = null, ev = null, mode = 'new', master = null, purpos
   if (own) { fp.value = own; priceTouched = true; }
   let inviteFor = null, phoneTouched = false;
   $('#fPhone', sh).oninput = () => { phoneTouched = true; };
+  let taxTouched = false; $('#fTax', sh).oninput = () => { taxTouched = true; };
   const prefill = () => {
     if (isEv) return;
     const name = fn.value.trim(), known = name in (S.settings.clients || {}), pr = clientPrice(name);
     if (!phoneTouched) $('#fPhone', sh).value = name ? clientPhone(name) : '';
+    if (!taxTouched) $('#fTax', sh).value = name ? clientTaxId(name) : '';
     if (!editing && inviteFor !== name) { inviteFor = name; $('#fEmails', sh).value = clientEmails(name).join(', '); $('#fInvite', sh).checked = clientInvites(name); }
     if (!priceTouched) fp.value = pr || '';
     fpn.textContent = !name ? '' : known ? '(מחיר המטופל/ת)' : editing ? '' : '(מטופל/ת חדש/ה · יישמר כברירת מחדל)';
@@ -3597,7 +3675,8 @@ function showForm({ start = null, ev = null, mode = 'new', master = null, purpos
   if (cnt) cnt.addEventListener('change', () => { cntTouched = true; });
   $('#fCancel', sh).onclick = () => { if (editing) showDetails(ev); else closeSheet(); };
   $('#fSave', sh).onclick = async () => {
-    const name = $('#fName', sh).value.trim(), phone = isEv ? '' : $('#fPhone', sh).value.trim();
+    const name = $('#fName', sh).value.trim(), phone = isEv ? '' : $('#fPhone', sh).value.trim(), tax = isEv ? '' : cleanTaxId($('#fTax', sh).value);
+    if (!isEv && $('#fTax', sh).value.trim() && !validTaxId(tax)) { $('#fErr', sh).textContent = 'מספר תעודת הזהות לא תקין (בודקים את 9 הספרות).'; return; }
     if (!name) { $('#fErr', sh).textContent = isEv ? 'יש למלא כותרת.' : 'יש למלא את שם המטופל/ת.'; return; }
     const st = fromInputs($('#fDate', sh).value, fs.value), en = fromInputs($('#fDate', sh).value, fe.value);
     if (!(en > st)) { $('#fErr', sh).textContent = 'שעת הסיום צריכה להיות אחרי שעת ההתחלה.'; return; }
@@ -3685,12 +3764,16 @@ function showForm({ start = null, ev = null, mode = 'new', master = null, purpos
         if (emails.length) info.emails = emails;
         if (emails.length || info.invite) { if (invite) info.invite = true; else delete info.invite; }
         if (phone && phone !== clientPhone(name)) info.parent_phone = phone;
+        if (tax) info.tax_id = tax;
         const wl = (S.settings.waitlist || []).filter(x => !wait || x.id !== wait.id);
         const st = { ...S.settings, waitlist: wl, locations: [...(S.settings.locations || [])], clients: { ...(S.settings.clients || {}), [name]: info } };
         const newLoc = addLocation(st, body.location);
         if (JSON.stringify(info) !== before || wl.length !== (S.settings.waitlist || []).length || newLoc) saveSettings(st);
         if (invite) toast(`נוספה פגישה: ${name} · נשלח זימון`);
-      } else if (!isEv && phoneTouched) saveClientPhone(name, phone);
+      } else if (!isEv && (phoneTouched || taxTouched)) {
+        if (phoneTouched) await saveClientPhone(name, phone);
+        if (taxTouched && tax !== clientTaxId(name)) await updateClientInfo(name, i => { if (tax) i.tax_id = tax; else delete i.tax_id; });
+      }
       changed();
     } catch (err) { if (btn) { btn.disabled = false; btn.textContent = editing ? 'שמירה' : 'הוספה'; } handleErr(err); }
     finally { if (!btn) busy(false); }
