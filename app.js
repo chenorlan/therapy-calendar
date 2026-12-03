@@ -1,4 +1,4 @@
-const APP_VERSION = '45';
+const APP_VERSION = '46';
 /* יומן הטיפולים – גרסת אנדרואיד (אפליקציית רשת).
    כל הנתונים נשמרים ב-Google Calendar, באותם שדות שאפליקציית Windows משתמשת בהם,
    ולכן שתי האפליקציות מסונכרנות. */
@@ -16,7 +16,10 @@ const APP_KEYS = ['attended', ...PAY_KEYS, ...CANCEL_KEYS, ...RCPT_KEYS, 'price'
 const CANCEL_REASONS = [['client', 'ביטול של המטופל/ת'], ['sick', 'מחלה'], ['me', 'ביטול שלי'], ['holiday', 'חג / חופשה'], ['noshow', 'לא הגיע/ה בלי הודעה'], ['other', 'אחר']];
 const APP_FOLDER = 'יומן הטיפולים', BACKUPS_FOLDER = 'גיבויים', SETTINGS_FILE = 'הגדרות.json', BACKUP_KEEP = 30;
 const OLD_MORNING_ITEM = 'טיפול בקלינאות תקשורת';
-const DEFAULT_MORNING = { env: 'sandbox', item: 'טיפולי שפה ודיבור בחודש {חודש}', template: 'עבור {מספר_טיפולים} טיפולים בתאריכים: {תאריכים}', vat_included: true, send_email: true, send_whatsapp: true };
+const OLD_MORNING_ITEMS = [OLD_MORNING_ITEM, 'טיפולי שפה ודיבור בחודש {חודש}'];
+const OLD_MORNING_TEMPLATE = 'עבור {מספר_טיפולים} טיפולים בתאריכים: {תאריכים}';
+// כותרת הקבלה + שורה נפרדת לכל טיפול (במקום רשימת תאריכים בהערה) – זהה ל-Windows
+const DEFAULT_MORNING = { env: 'sandbox', item: '{מספר_טיפולים} טיפולי שפה ודיבור ל{שם_פרטי}', line: 'טיפול שפה ודיבור ב{תאריך}', template: '', vat_included: true, send_email: true, send_whatsapp: true };
 const DEFAULT_SETTINGS = { version: 1, default_price: 0, clients: {}, backup_email: true, holidays: true, morning: { ...DEFAULT_MORNING } };
 // ---- חגי ישראל (לוח ישראלי, שמות בעברית) מ-hebcal.com – זהה ל-Windows
 const HOL = {};  // 'YYYY-MM-DD' → [[שם, 'yomtov'|'other']]
@@ -155,7 +158,11 @@ const MORNING_AUTH = { production: 'https://api.morning.co/idp/v1/oauth/token', 
 const MORNING_UPLOAD_URL = 'https://apigw.greeninvoice.co.il/file-upload/v1/url';
 const MORNING_PAY = { cash: 1, bank: 4, bit: 10, paybox: 10, other: 11 };
 const morningCfg = () => { const m = { ...DEFAULT_MORNING, ...(S.settings.morning || {}) };
-  for (const k of ['item', 'template', 'env']) if (typeof m[k] !== 'string') m[k] = DEFAULT_MORNING[k] || ''; if (m.item === OLD_MORNING_ITEM) m.item = DEFAULT_MORNING.item; return m; };
+  for (const k of ['item', 'line', 'template', 'env']) if (typeof m[k] !== 'string') m[k] = DEFAULT_MORNING[k] || '';
+  if (OLD_MORNING_ITEMS.includes(m.item)) m.item = DEFAULT_MORNING.item;
+  if (m.template.trim() === OLD_MORNING_TEMPLATE) m.template = '';
+  if (!m.line.trim()) m.line = DEFAULT_MORNING.line;
+  return m; };
 function monthsText(ss) {
   // החודשים של הטיפולים, למשל „נובמבר 2026” או „אוקטובר ונובמבר 2026” – זהה ל-Windows
   const ms = [...new Set(ss.map(e => { const s = evTimes(e).s; return s.getFullYear() * 100 + s.getMonth(); }))].sort();
@@ -164,11 +171,20 @@ function monthsText(ss) {
   if (years.size === 1) { const n = ms.map(x => MONTHS[x % 100]); return (n.length === 1 ? n[0] : n.slice(0, -1).join(', ') + ' ו' + n[n.length - 1]) + ' ' + Math.floor(ms[0] / 100); }
   return ms.map(x => MONTHS[x % 100] + ' ' + Math.floor(x / 100)).join(', ');
 }
-function renderItem(item, ss) {
+function renderItem(item, ss, clientName = '') {
+  // כותרת הקבלה, למשל „4 טיפולי שפה ודיבור לאדר” – זהה ל-Windows
   item = (item || '').trim() || DEFAULT_MORNING.item;
-  if (item === OLD_MORNING_ITEM) item = DEFAULT_MORNING.item;
+  if (OLD_MORNING_ITEMS.includes(item)) item = DEFAULT_MORNING.item;
   if (new Set(ss.map(e => { const d = evTimes(e).s; return d.getFullYear() * 100 + d.getMonth(); })).size > 1) item = item.split('בחודש {חודש}').join('בחודשים {חודש}');
-  return item.split('{חודש}').join(monthsText(ss)).trim();
+  if (ss.length === 1) item = item.split('{מספר_טיפולים} טיפולי ').join('טיפול ');
+  const first = String(clientName || '').trim().split(/\s+/)[0] || '';
+  return item.split('{חודש}').join(monthsText(ss)).split('{מספר_טיפולים}').join(String(ss.length))
+    .split('{שם_פרטי}').join(first).split('{שם_מטופל}').join(clientName || '').trim();
+}
+function renderLine(line, ev) {
+  // שורת טיפול בקבלה, למשל „טיפול שפה ודיבור ב8.10” – זהה ל-Windows
+  const d = evTimes(ev).s;
+  return ((line || '').trim() || DEFAULT_MORNING.line).split('{תאריך}').join(`${d.getDate()}.${d.getMonth() + 1}`).trim();
 }
 const morningKeys = env => (store.get('morningKeys', {}) || {})[env] || {};
 const morningReady = () => { const k = morningKeys(morningCfg().env); return !!(k.id && k.secret); };
@@ -389,14 +405,14 @@ const sessionAmount = ev => payAmount(ev) || evPrice(ev);
 const receiptDatesText = ss => ss.map(e => evTimes(e).s).sort((a, b) => a - b).map(dmy).join(', ');
 const renderReceiptText = (tpl, ss, name) => String(tpl || '').replace('{תאריכים}', receiptDatesText(ss)).replace('{מספר_טיפולים}', String(ss.length))
   .replace('{שם_מטופל}', name).replace('{סכום}', fmtMoney(ss.reduce((a, e) => a + (sessionAmount(e) || 0), 0)));
-function morningDocument(ss, { name, emails, send, item, remarks, date, vatIncluded, clientId = null, taxId = '' }) {
-  item = renderItem(item, ss);
-  const byPrice = {}, pays = {};
-  for (const e of ss) { const a = Math.round(sessionAmount(e) * 100) / 100; byPrice[a] = (byPrice[a] || 0) + 1; }
+function morningDocument(ss, { name, emails, send, item, remarks, date, vatIncluded, clientId = null, taxId = '', line = null, clientName = null }) {
+  const docTitle = renderItem(item, ss, clientName != null ? clientName : name), pays = {};
+  const ordered = [...ss].sort((a, b) => evTimes(a).s - evTimes(b).s);
   for (const e of ss) { const p = props(e), k = (p.pay_method || 'other') + '|' + (p.pay_date || date); pays[k] = Math.round(((pays[k] || 0) + sessionAmount(e)) * 100) / 100; }
   return { type: 320, date, lang: 'he', currency: 'ILS', vatType: 0, rounding: false, signed: true, attachment: !!(send && emails.length),
     client: clientId ? { id: clientId, name, emails } : { name, emails, add: false, ...(taxId ? { taxId } : {}) },
-    income: Object.entries(byPrice).sort((a, b) => a[0] - b[0]).map(([price, n]) => ({ description: item, quantity: n, price: Number(price), currency: 'ILS', vatType: vatIncluded ? 1 : 0 })),
+    description: docTitle,
+    income: ordered.map(e => ({ description: renderLine(line, e), quantity: 1, price: Math.round(sessionAmount(e) * 100) / 100, currency: 'ILS', vatType: vatIncluded ? 1 : 0 })),
     payment: Object.entries(pays).sort((a, b) => a[0].split('|')[1].localeCompare(b[0].split('|')[1])).map(([k, price]) => { const [m, d] = k.split('|'); return { type: MORNING_PAY[m] || 11, price, currency: 'ILS', date: d }; }),
     remarks };
 }
@@ -2525,12 +2541,12 @@ function showBulkReceipts(monthIdx = null) {
           let contact = clientInfo(j.name).morning_client || null;
           if (!contact) { try { contact = (await findMorningContact(m.env, j.payer || j.name, j.realPayer))[0]; } catch { contact = null; } }
           const emails = (contact && contact.emails && contact.emails.length) ? contact.emails : clientEmails(j.name);
-          const body = morningDocument(j.ss, { name: (contact && contact.name) || j.payer, emails, send: send && emails.length > 0, item: m.item, remarks: renderReceiptText(m.template || '', j.ss, j.name), date, vatIncluded: m.vat_included, clientId: contact ? contact.id : null, taxId: clientTaxId(j.name) });
+          const body = morningDocument(j.ss, { name: (contact && contact.name) || j.payer, emails, send: send && emails.length > 0, item: m.item, remarks: renderReceiptText(m.template || '', j.ss, j.name), date, vatIncluded: m.vat_included, clientId: contact ? contact.id : null, taxId: clientTaxId(j.name), line: m.line, clientName: j.name });
           const res = await morningCreate(m.env, body), url = res.url || {};
           const ch = { rcpt_issued: 'yes', rcpt_no: String(res.number || ''), rcpt_date: date, rcpt_doc: String(res.id || ''), rcpt_url: typeof url === 'object' ? (url.he || url.origin || '') : String(url), rcpt_src: 'morning', rcpt_count: j.ss.length > 1 ? String(j.ss.length) : '' };
           for (const e of j.ss) await setStatus(e, ch);
           if (contact) await linkMorningContact(j.name, contact);
-          done.push([j.ss[0], receiptWaText(j.ss, j.name, ch.rcpt_no, ch.rcpt_url, renderItem(m.item, j.ss))]);
+          done.push([j.ss[0], receiptWaText(j.ss, j.name, ch.rcpt_no, ch.rcpt_url, renderItem(m.item, j.ss, j.name))]);
           ok++;
         } catch (e) { errors.push(`${j.name}: ${e.message}`); }
       }
@@ -2981,8 +2997,9 @@ function showMorningSettings(then) {
       <p class="note">Morning חוסמים חיבור ישיר מהטלפון, ולכן הבקשות עוברות דרך ממסר קטן ב-Google Apps Script בחשבון שלך (לפי המדריך).</p></div>
     <div class="field"><label>מזהה מפתח (ID)</label><input type="text" dir="ltr" id="moId" autocomplete="off"></div>
     <div class="field"><label>מפתח סודי (Secret)</label><input type="text" dir="ltr" id="moSecret" autocomplete="off" style="-webkit-text-security:disc"><button class="btn" id="moShow" type="button" style="margin-top:6px">הצגה</button></div>
-    <div class="field"><label>תיאור השירות</label><input type="text" id="moItem" value="${esc(m.item)}"><p class="note">{חודש} = החודש של הטיפולים (למשל „נובמבר 2026”).</p></div>
-    <div class="field"><label>טקסט קבוע על הקבלה</label><textarea id="moTpl" rows="3">${esc(m.template)}</textarea>
+    <div class="field"><label>כותרת הקבלה</label><input type="text" id="moItem" value="${esc(m.item)}"><p class="note">{מספר_טיפולים} {שם_פרטי} {שם_מטופל} {חודש} – למשל „4 טיפולי שפה ודיבור לאדר”.</p></div>
+    <div class="field"><label>שורה לכל טיפול</label><input type="text" id="moLine" value="${esc(m.line)}"><p class="note">{תאריך} = היום והחודש של הטיפול, למשל „טיפול שפה ודיבור ב8.10”.</p></div>
+    <div class="field"><label>הערה על הקבלה (לא חובה)</label><textarea id="moTpl" rows="3">${esc(m.template)}</textarea>
       <p class="note">אפשר להשתמש ב: {תאריכים} {מספר_טיפולים} {שם_מטופל} {סכום}</p></div>
     <label class="check"><input type="checkbox" id="moVat" ${m.vat_included ? 'checked' : ''}>המחירים כוללים מע״מ</label>
     <label class="check"><input type="checkbox" id="moSend" ${m.send_email ? 'checked' : ''}>לשלוח את הקבלה למייל של המטופל/ת או ההורה</label>
@@ -3004,7 +3021,7 @@ function showMorningSettings(then) {
   $('#moCancel', sh).onclick = closeSheet;
   $('#moSave', sh).onclick = async () => {
     keep(); store.set('morningKeys', k); store.set('morningRelay', $('#moRelay', sh).value.trim());
-    await saveSettings({ ...S.settings, ...($('#moRelay', sh).value.trim() ? { relay_url: $('#moRelay', sh).value.trim() } : {}), morning: { env, item: $('#moItem', sh).value.trim() || DEFAULT_MORNING.item, template: $('#moTpl', sh).value.trim(), vat_included: $('#moVat', sh).checked, send_email: $('#moSend', sh).checked, send_whatsapp: $('#moWa', sh).checked } });
+    await saveSettings({ ...S.settings, ...($('#moRelay', sh).value.trim() ? { relay_url: $('#moRelay', sh).value.trim() } : {}), morning: { env, item: $('#moItem', sh).value.trim() || DEFAULT_MORNING.item, line: $('#moLine', sh).value.trim() || DEFAULT_MORNING.line, template: $('#moTpl', sh).value.trim(), vat_included: $('#moVat', sh).checked, send_email: $('#moSend', sh).checked, send_whatsapp: $('#moWa', sh).checked } });
     closeSheet(); if (then) then();
   };
 }
@@ -3077,7 +3094,7 @@ function showMorningIssue({ ev = null, client = null, extra = [], preIds = null,
     <div class="field"><label>איש קשר ב-Morning</label><div class="two"><select id="miContact" style="flex:3"></select><button class="btn" id="miFind" style="flex:1">🔎 חיפוש</button><button class="btn" id="miNew" style="flex:1">➕ חדש</button></div><p class="note" id="miCInfo" style="margin:4px 0 0"></p></div>
     <div class="field"><label>שם על הקבלה</label><input type="text" id="miName"></div>
     <div class="field"><label class="check"><input type="checkbox" id="miSend" ${m.send_email ? 'checked' : ''}>לשלוח את הקבלה במייל ל:</label><input type="email" dir="ltr" id="miEmails"></div>
-    <div class="field"><label>תיאור השירות</label><input type="text" id="miItem" value="${esc(m.item)}"></div>
+    <div class="field"><label>כותרת הקבלה</label><input type="text" id="miItem" value="${esc(m.item)}"></div>
     <div class="field"><label>טקסט קבוע</label><textarea id="miRemarks" rows="3"></textarea></div>
     <div class="field"><label>תאריך המסמך</label><input type="date" id="miDate" value="${docDate || isoDate(today())}"></div>
     <p class="totals" id="miSum" style="padding:0"></p><p class="err" id="miErr"></p>
@@ -3090,7 +3107,7 @@ function showMorningIssue({ ev = null, client = null, extra = [], preIds = null,
     const ss = chosen(), total = ss.reduce((a, e) => a + (sessionAmount(e) || 0), 0), by = {};
     for (const e of ss) by[payLabel(e) || 'לא צוין'] = (by[payLabel(e) || 'לא צוין'] || 0) + (sessionAmount(e) || 0);
     if (!touched) $('#miRemarks', sh).value = ss.length ? renderReceiptText(m.template, ss, name) : '';
-    if (!itemTouched) $('#miItem', sh).value = renderItem(m.item, ss);
+    if (!itemTouched) $('#miItem', sh).value = renderItem(m.item, ss, name);
     $('#miSum', sh).textContent = ss.length ? `${ss.length} טיפולים · סה״כ ${fmtMoney(total)} · תשלום: ${Object.entries(by).map(([k, v]) => k + ' ' + fmtMoney(v)).join(', ')}` : 'לא נבחרו טיפולים.';
   };
   let contacts = {};
@@ -3151,7 +3168,7 @@ function showMorningIssue({ ev = null, client = null, extra = [], preIds = null,
     busy(true); progressSheet('מפיק קבלה ב-Morning…');
     try {
       const contact = contacts[cid] || null;
-      const body = morningDocument(ss, { name: payer, emails, send, item, remarks, date, vatIncluded: m.vat_included, clientId: contact ? contact.id : null, taxId: clientTaxId(name) });
+      const body = morningDocument(ss, { name: payer, emails, send, item, remarks, date, vatIncluded: m.vat_included, clientId: contact ? contact.id : null, taxId: clientTaxId(name), line: m.line, clientName: name });
       const res = await morningCreate(m.env, body);
       const url = res.url || {};
       const ch = { rcpt_issued: 'yes', rcpt_no: String(res.number || ''), rcpt_date: date, rcpt_doc: String(res.id || ''), rcpt_url: typeof url === 'object' ? (url.he || url.origin || '') : String(url), rcpt_src: 'morning', rcpt_count: ss.length > 1 ? String(ss.length) : '' };
