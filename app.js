@@ -1,4 +1,4 @@
-const APP_VERSION = '47';
+const APP_VERSION = '48';
 /* יומן הטיפולים – גרסת אנדרואיד (אפליקציית רשת).
    כל הנתונים נשמרים ב-Google Calendar, באותם שדות שאפליקציית Windows משתמשת בהם,
    ולכן שתי האפליקציות מסונכרנות. */
@@ -108,6 +108,7 @@ function sameDay(a, b) { return a.getFullYear() === b.getFullYear() && a.getMont
 function weekStart(d) { return addDays(new Date(d.getFullYear(), d.getMonth(), d.getDate()), -d.getDay()); }
 function hm(d) { return pad(d.getHours()) + ':' + pad(d.getMinutes()); }
 function dmy(d) { return pad(d.getDate()) + '/' + pad(d.getMonth() + 1) + '/' + d.getFullYear(); }
+const ddmm = d => pad(d.getDate()) + '/' + pad(d.getMonth() + 1);
 function hebDate(d) { return `${d.getDate()} ב${MONTHS[d.getMonth()]} ${d.getFullYear()}`; }
 function isoDate(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
 function localStr(d) { return isoDate(d) + 'T' + hm(d) + ':00'; }
@@ -1784,6 +1785,7 @@ function renderQuickBar() {
   bar.hidden = !ready;
   if (!ready) return;
   const n = unmarkedSessions(allKnown()).length, w = (S.settings.waitlist || []).length;
+  const rd = Object.keys(paidWithoutReceipt()).length;
   const al = computeAlerts().length, mk = feat('makeups') ? uniqueSessions(allKnown()).filter(makeupDue).length : 0;
   const chips = [
     ['alerts', al, `<button class="qchip warn" id="qbAlerts">🔔 ${al}</button>`, showAlerts],
@@ -1795,12 +1797,35 @@ function renderQuickBar() {
     ['waitlist', 1, `<button class="qchip" id="qbWait">⏳ המתנה${w ? ` (${w})` : ''}</button>`, showWaitlist],
     ['slots', 1, '<button class="qchip" id="qbSlot">🔎 שעה פנויה</button>', () => showSlotFinder({ onPick: sl => showNewMenu(sl[0]) })],
     ['cancelday', 1, '<button class="qchip" id="qbCday">🤒 יום ביטול</button>', () => showCancelDay()],
+    ['receiptsdue', 1, `<button class="qchip ${rd ? 'warn' : ''}" id="qbDue">🧾 קבלות להנפקה${rd ? ` (${rd})` : ''}</button>`, () => showReceiptsDue()],
     ['morning', 1, '<button class="qchip" id="qbRcpt">🧾 קבלה</button>', () => showMorningIssue()],
     ['bulkreceipts', feat('morning') ? 1 : 0, '<button class="qchip" id="qbBulk">🧾 קבלות לחודש</button>', () => showBulkReceipts()],
   ].filter(c => feat(c[0]) && c[1]);
   bar.innerHTML = chips.map(c => c[2]).join('');
   bar.hidden = !chips.length;
   bar.querySelectorAll('button').forEach((b, i) => b.onclick = chips[i][3]);
+}
+
+// קבלות להנפקה: מי ששילם ועוד לא הוצאה לו קבלה – זהה ל-Windows
+function showReceiptsDue() {
+  const groups = paidWithoutReceipt();
+  const data = Object.entries(groups).map(([name, ss]) => ({ name, ss, total: ss.reduce((t, e) => t + (sessionAmount(e) || 0), 0) }))
+    .sort((a, b) => evTimes(a.ss[0]).s - evTimes(b.ss[0]).s);
+  const total = data.reduce((t, d) => t + d.total, 0), mo = feat('morning');
+  const sh = openSheet(`<h3 style="margin:4px 0 6px">🧾 קבלות להנפקה</h3>
+    <p class="note">טיפולים שסומנו כשולמו ועוד לא הוצאה עליהם קבלה (הוותיקים ראשונים).</p>
+    ${data.length ? `<p><b>${data.length} מטופלים · ${fmtMoney(total)}</b></p>` + data.map((d, i) => {
+      const methods = [...new Set(d.ss.map(payLabel).filter(Boolean))].join(', ');
+      return `<div class="card" style="padding:10px 12px;margin-bottom:8px">
+        <div style="display:flex;justify-content:space-between;gap:8px"><b>${esc(d.name)}</b><b>${d.total ? fmtMoney(d.total) : '—'}</b></div>
+        <div class="note">${d.ss.length === 1 ? "טיפול אחד" : d.ss.length + " טיפולים"}: ${d.ss.map(e => ddmm(evTimes(e).s)).join(', ')}${methods ? ' · ' + esc(methods) : ''}</div>
+        <div style="display:flex;gap:8px;margin-top:6px">${mo ? `<button class="btn primary" data-iss="${i}" style="flex:1">🧾 הפקת קבלה</button>` : ''}<button class="btn" data-man="${i}" style="flex:1">✍ הוצאתי בעצמי</button></div></div>`;
+    }).join('') : '<p>אין קבלות פתוחות – כל מי ששילם קיבל קבלה 🎉</p>'}
+    <div class="actions">${mo && data.length > 1 ? '<button class="btn" id="rdBulk">🧾 הפקה לכמה מטופלים יחד…</button>' : ''}<button class="btn" id="rdClose">סגירה</button></div>`);
+  sh.querySelectorAll('[data-iss]').forEach(b => b.onclick = () => { const d = data[+b.dataset.iss]; safeIssue({ ev: d.ss[0], extra: d.ss, preIds: d.ss.map(e => e.id), onBack: showReceiptsDue }); });
+  sh.querySelectorAll('[data-man]').forEach(b => b.onclick = () => showReceiptIssued(data[+b.dataset.man].ss[0]));
+  const bulk = $('#rdBulk', sh); if (bulk) bulk.onclick = () => showBulkReceipts();
+  $('#rdClose', sh).onclick = closeSheet;
 }
 
 // מי חייב לי + תזכורת תשלום
@@ -2027,6 +2052,7 @@ const FEATURES = [
   ['photo', '📷 מסמך מצילום', 'קריאת אישורי תשלום והוצאות מצילום (Gemini)'],
   ['inbox', '📥 תיבת קלט', 'מסמכים מתיקייה ב-Google Drive'],
   ['morning', '🧾 קבלות ב-Morning', 'הפקת חשבוניות מס/קבלה'],
+  ['receiptsdue', '🧾 קבלות להנפקה', 'מי שילם ועוד לא הוצאה לו קבלה'],
   ['expenses', '📤 הוצאות ל-Morning', 'העלאת קבלות על הוצאות'],
   ['reminders', '⏰ תזכורות למטופלים', 'מייל אוטומטי יום לפני הטיפול'],
   ['waitlist', '⏳ רשימת המתנה', 'מי מחכה לתור'],
