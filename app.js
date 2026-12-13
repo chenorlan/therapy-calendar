@@ -1,4 +1,4 @@
-const APP_VERSION = '48';
+const APP_VERSION = '49';
 /* יומן הטיפולים – גרסת אנדרואיד (אפליקציית רשת).
    כל הנתונים נשמרים ב-Google Calendar, באותם שדות שאפליקציית Windows משתמשת בהם,
    ולכן שתי האפליקציות מסונכרנות. */
@@ -2631,8 +2631,8 @@ const ASSIST_SCHEMA = { type: 'OBJECT', properties: {
   action: { type: 'STRING', enum: ['create', 'move', 'cancel', 'attended', 'paid', 'question', 'unknown'] },
   client: { type: 'STRING' }, event_id: { type: 'STRING' }, date: { type: 'STRING' }, time: { type: 'STRING' },
   minutes: { type: 'INTEGER' }, weekly_count: { type: 'INTEGER' },
-  reason: { type: 'STRING', enum: ['', 'client', 'sick', 'me', 'holiday', 'noshow', 'other'] },
-  method: { type: 'STRING', enum: ['', 'cash', 'bank', 'bit', 'paybox', 'other'] },
+  reason: { type: 'STRING', enum: ['client', 'sick', 'me', 'holiday', 'noshow', 'other'] },
+  method: { type: 'STRING', enum: ['cash', 'bank', 'bit', 'paybox', 'other'] },
   amount: { type: 'NUMBER' }, explanation: { type: 'STRING' } }, required: ['action', 'explanation'] };
 const ASSIST_SYSTEM = `את/ה עוזר/ת יומן של קלינאית תקשורת. היא כותבת בקשה בעברית חופשית, ואת/ה מתרגם/ת אותה לפעולה אחת.
 פעולות: create – פגישה חדשה למטופל/ת (date, time, minutes, ואם ביקשה „כל שבוע” – weekly_count, ברירת מחדל 10);
@@ -2663,7 +2663,7 @@ async function geminiAssist(request) {
     const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, { method: 'POST', headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     if (r.status === 404) continue;
     if (GEMINI_BUSY.includes(r.status)) { busy2 = true; continue; }
-    if (!r.ok) throw new Error(`שגיאה מ-Gemini (${r.status}).`);
+    if (!r.ok) { let d = ''; try { d = ((await r.json()).error || {}).message || ''; } catch { } throw new Error(`שגיאה מ-Gemini (${r.status}).` + (d ? '\n' + d.slice(0, 300) : '')); }
     const j = await r.json(); recordUsage(model, j);
     return JSON.parse(j.candidates[0].content.parts[0].text);
   }
