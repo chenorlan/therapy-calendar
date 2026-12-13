@@ -1,4 +1,4 @@
-const APP_VERSION = '46';
+const APP_VERSION = '47';
 /* יומן הטיפולים – גרסת אנדרואיד (אפליקציית רשת).
    כל הנתונים נשמרים ב-Google Calendar, באותם שדות שאפליקציית Windows משתמשת בהם,
    ולכן שתי האפליקציות מסונכרנות. */
@@ -1821,7 +1821,7 @@ function showDebts(include = true, f = null) {
     ${data.length ? data.map((d, i) => `<div class="card" style="margin:8px 0;padding:10px">
       <div style="display:flex;gap:8px;align-items:center"><b style="flex:1">${esc(d.name)}</b><b>${d.total ? fmtMoney(d.total) : '—'}</b></div>
       <div class="note">${d.sessions.length} טיפולים${d.unmarked ? ` · מהם ${d.unmarked} לא סומנו` : ''}: ${d.sessions.map(e => dmy(evTimes(e).s).slice(0, 5)).join(', ')}</div>
-      <button class="btn" data-rem="${i}" style="margin-top:6px">📨 תזכורת תשלום</button></div>`).join('')
+      <div style="display:flex;gap:8px;margin-top:6px"><button class="btn" data-rem="${i}" style="flex:1">📨 תזכורת תשלום</button><button class="btn primary" data-paid="${i}" style="flex:1">✓ שולם</button></div></div>`).join('')
       : `<p>אין חובות פתוחים${period} 🎉</p>`}
     ${data.length ? `<p><b>סה"כ${period}: ${fmtMoney(tot)} · ${data.length} מטופלים</b></p><button class="btn primary" id="dbAll" style="width:100%">📨 תזכורת לכולם</button>` : ''}
     <p class="note">החישוב לפי השנתיים האחרונות. טיפול שלא התקיים לא נחשב חוב.</p>
@@ -1833,12 +1833,56 @@ function showDebts(include = true, f = null) {
   if ($('#dbTo', sh)) $('#dbTo', sh).onchange = e => again({ to: e.target.value });
   $('#dbInc', sh).onchange = e => showDebts(e.target.checked, f);
   sh.querySelectorAll('[data-rem]').forEach(b => b.onclick = () => showPayReminder(data[+b.dataset.rem], include));
+  sh.querySelectorAll('[data-paid]').forEach(b => b.onclick = () => showDebtPaid(data[+b.dataset.paid], () => showDebts(include, f)));
   if ($('#dbAll', sh)) $('#dbAll', sh).onclick = () => {
     const tpl = S.settings.pay_reminder || DEFAULT_PAY_REMINDER;
     showNotify(data.map(d => [d.sessions[0], renderReceiptText(tpl, d.sessions, d.name)]),
       `תזכורת תשלום ל-${data.length} מטופלים – לכל אחד הסכום והתאריכים שלו בתקופה שנבחרה (לחיצה על שם מציגה את ההודעה):`, 'תזכורת תשלום', () => showDebts(include, f));
   };
   $('#dbClose', sh).onclick = closeSheet;
+}
+function showDebtPaid(d, back) {
+  // סימון „שולם” ישירות ממסך „מי חייב לי”: בוחרים טיפולים ואיך שולם – זהה ל-Windows
+  const sh = openSheet(`<h3 style="margin:4px 0 6px">✓ שולם – ${esc(d.name)}</h3>
+    <div class="sec">על אילו טיפולים?</div>
+    ${d.sessions.map((e, i) => `<label class="check"><input type="checkbox" data-dp="${i}" checked>${esc(dmy(evTimes(e).s))}${sessionAmount(e) ? ' · ' + fmtMoney(sessionAmount(e)) : ''}${attended(e) !== 'yes' ? ' <span class="note">(לא סומן אם התקיים)</span>' : ''}</label>`).join('')}
+    <div class="sec">איך שולם?</div>
+    ${PAY_METHODS.map(([k, l]) => `<label class="radio"><input type="radio" name="dpm" value="${k}">${l}</label>`).join('')}
+    <div class="field"><input type="text" id="dpNote" placeholder="מה? למשל צ׳ק, כרטיס אשראי…" disabled></div>
+    <div class="two"><div class="field"><label>תאריך התשלום</label><input type="date" id="dpDate" value="${isoDate(today())}"></div>
+      <div class="field"><label>אסמכתא</label><input type="text" id="dpRef" placeholder="לא חובה"></div></div>
+    <p class="note" id="dpSum"></p><p class="err" id="dpErr"></p>
+    <div class="actions"><button class="btn primary" id="dpSave">שמירה</button><button class="btn" id="dpBack">חזרה</button></div>`);
+  const chosen = () => d.sessions.filter((e, i) => sh.querySelector(`[data-dp="${i}"]`).checked);
+  const sum = () => { const ss = chosen(); $('#dpSum', sh).textContent = `${ss.length} טיפולים · סה״כ ${fmtMoney(ss.reduce((t, e) => t + (sessionAmount(e) || 0), 0))}`; };
+  sh.querySelectorAll('[data-dp]').forEach(c => c.onchange = sum); sum();
+  const note = $('#dpNote', sh);
+  sh.querySelectorAll('input[name=dpm]').forEach(r => r.onchange = () => { note.disabled = r.value !== 'other'; if (r.value === 'other') note.focus(); });
+  $('#dpBack', sh).onclick = back;
+  $('#dpSave', sh).onclick = async () => {
+    const err = t => { $('#dpErr', sh).textContent = t; };
+    const ss = chosen(), m = sh.querySelector('input[name=dpm]:checked');
+    if (!ss.length) return err('יש לבחור לפחות טיפול אחד.');
+    if (!m) return err('יש לבחור איך שולם.');
+    if (m.value === 'other' && !note.value.trim()) return err('יש לכתוב מה אמצעי התשלום.');
+    const date = $('#dpDate', sh).value || isoDate(today()), ref = $('#dpRef', sh).value.trim(), method = m.value, other = note.value.trim();
+    progressSheet(`מסמן ${ss.length} טיפולים כשולמו…`, ' ');
+    busy(true);
+    try {
+      for (const e of ss) {
+        const a = sessionAmount(e);
+        await setStatus(e, { ...(attended(e) !== 'yes' ? { attended: 'yes' } : {}), paid: 'yes', pay_method: method, pay_note: method === 'other' ? other : '',
+          pay_amount: a ? String(a) : '', pay_date: date, pay_ref: ref });
+      }
+    } catch (e) { busy(false); alertSheet('השמירה נכשלה', (e && e.message) || String(e), back); return; }
+    busy(false);
+    toast(`✓ ${ss.length} טיפולים של ${d.name} סומנו כשולמו`);
+    if (feat('morning') && morningReady() && !ss.some(receiptIssued)) {
+      const yes = await choose('קבלה ב-Morning', `להפיק עכשיו חשבונית מס/קבלה ל${d.name} על ${ss.length} הטיפולים ששולמו?`, [{ label: 'כן, להפיק', value: true, cls: 'primary' }]);
+      if (yes) { safeIssue({ ev: ss[0], extra: ss, preIds: ss.map(e => e.id), onBack: back }); return; }
+    }
+    back();
+  };
 }
 function showPayReminder(d, include) {
   const phone = clientPhone(d.name), emails = clientEmails(d.name);
