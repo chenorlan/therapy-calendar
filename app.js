@@ -1,4 +1,4 @@
-const APP_VERSION = '49';
+const APP_VERSION = '50';
 /* יומן הטיפולים – גרסת אנדרואיד (אפליקציית רשת).
    כל הנתונים נשמרים ב-Google Calendar, באותם שדות שאפליקציית Windows משתמשת בהם,
    ולכן שתי האפליקציות מסונכרנות. */
@@ -655,6 +655,50 @@ const G = {
     const stored = (fresh.extendedProperties && fresh.extendedProperties.private) || {};
     if (Object.entries(p).some(([k, v]) => v && stored[k] !== v)) throw new Error('Google קיבל את הבקשה אבל לא שמר את הסימון.');
     return fresh;
+  },
+  async seriesInstances(c, masterId, from, max = 1000) {
+    // כל המופעים מתאריך מסוים והלאה, כולל מופעים שבוטלו (status: cancelled)
+    const items = []; let page;
+    do {
+      const r = await api('GET', `/calendars/${enc(c)}/events/${enc(masterId)}/instances`, null, qs({ timeMin: from.toISOString(), showDeleted: 'true', maxResults: 250, pageToken: page }));
+      items.push(...(r.items || [])); page = r.nextPageToken;
+    } while (page && items.length < max);
+    const os = i => { const o = i.originalStartTime || i.start || {}; return o.dateTime ? new Date(o.dateTime) : parseDateOnly(o.date); };
+    return items.map(i => ({ ...i, _orig: os(i) })).sort((a, b) => a._orig - b._orig);
+  },
+  async splitSeries(ev, body, tz, notify = false) {
+    // „הפגישה הזו וכל הבאות”: הסדרה הישנה נגמרת לפני הפגישה, וסדרה חדשה מתחילה ממנה עם השינויים – זהה ל-Windows
+    const c = ev._calendar_id, m = await G.get(c, ev.recurringEventId);
+    const o = ev.originalStartTime || ev.start;
+    const cut = o.dateTime ? new Date(o.dateTime) : parseDateOnly(o.date);
+    const old = (await G.seriesInstances(c, m.id, new Date(cut.getTime() - 60000))).filter(i => i._orig >= cut);
+    const info = rruleInfo(m.recurrence), mp = (m.extendedProperties || {}).private || {};
+    const newStart = new Date(body.start.dateTime);
+    let rec = rruleWithWeekday((m.recurrence || []).filter(r => /^RRULE:/i.test(r)), newStart);
+    rec = rec.map(r => 'RRULE:' + r.slice(6).split(';').filter(x => x && !/^(COUNT|UNTIL)=/i.test(x)).join(';')
+      + (info.count ? ';COUNT=' + Math.max(1, old.length) : info.until ? ';UNTIL=' + info.until : ''));
+    const nb = { summary: body.summary || m.summary, description: body.description ?? m.description ?? '', location: body.location ?? m.location ?? '',
+      start: body.start, end: body.end, recurrence: rec, reminders: body.reminders || m.reminders,
+      extendedProperties: { private: { ...mp, ...((body.extendedProperties || {}).private || {}) } } };
+    if (m.colorId) nb.colorId = m.colorId;
+    if (m.attendees) { nb.attendees = m.attendees; if ('guestsCanSeeOtherGuests' in m) nb.guestsCanSeeOtherGuests = m.guestsCanSeeOtherGuests; }
+    const created = await G.insert(c, nb, notify);
+    // הסדרה הישנה מסתיימת שנייה לפני הפגישה שנבחרה
+    const until = new Date(cut.getTime() - 1000).toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
+    const oldRec = (m.recurrence || []).map(r => /^RRULE:/i.test(r) ? 'RRULE:' + r.slice(6).split(';').filter(x => x && !/^(COUNT|UNTIL)=/i.test(x)).join(';') + ';UNTIL=' + until : r);
+    try { await G.patch(c, m.id, { recurrence: oldRec }, notify); }
+    catch (e) { try { await G.del(c, created.id); } catch { } throw e; }
+    // מעבירים לסדרה החדשה פגישות שבוטלו וסימונים (התקיימה, תשלום, הערות, מספר מפגש…)
+    const fresh = (await G.seriesInstances(c, created.id, new Date(newStart.getTime() - 60000), old.length + 5)).filter(i => i.status !== 'cancelled');
+    const np = nb.extendedProperties.private; let kept = 0;
+    for (let k = 0; k < Math.min(old.length, fresh.length); k++) {
+      const a = old[k], b = fresh[k];
+      if (a.status === 'cancelled') { await G.del(c, b.id); continue; }
+      const ap = (a.extendedProperties || {}).private || {};
+      const own = Object.fromEntries(Object.entries(ap).filter(([key, v]) => v !== mp[key] && !(key === 'price' && 'price' in np)));
+      if (Object.keys(own).length) { await G.setProps(c, b.id, { ...np, ...own }); kept++; }
+    }
+    return { created, moved: old.filter(i => i.status !== 'cancelled').length, kept };
   },
   async updateSeries(c, masterId, body, tz, notify = false, newDate = null) {
     const m = await G.get(c, masterId);
@@ -3681,7 +3725,7 @@ function showForm({ start = null, ev = null, mode = 'new', master = null, purpos
     repeatLabel = info.interval === 1 ? 'חוזר כל שבוע' : info.interval === 2 ? 'חוזר כל שבועיים' : `חוזר כל ${info.interval} שבועות`;
     const ms = master.start || {};
     if (ms.dateTime) repeatNote = `מספר הפגישות נספר מהפגישה הראשונה בסדרה (${hebDate(new Date(ms.dateTime))}).`;
-  } else if (mode === 'instance') repeatNote = 'כדי לשנות את מספר הפגישות, עורכים את „כל הפגישות בסדרה”.';
+  } else if (mode === 'instance' || mode === 'following') repeatNote = 'כדי לשנות את מספר הפגישות, עורכים את „כל הפגישות בסדרה”.';
   const counts = [...Array.from({ length: 51 }, (_, i) => i + 2)];
   if (count && !counts.includes(count)) counts.push(count), counts.sort((a, b) => a - b);
   const showRepeat = ['new', 'single', 'series'].includes(mode) && !isEv && !oneTime;
@@ -3692,6 +3736,7 @@ function showForm({ start = null, ev = null, mode = 'new', master = null, purpos
     ${oneTime ? `<label class="check"><input type="checkbox" id="fTherapy" ${isEv ? '' : 'checked'}>זו פגישת טיפול חד-פעמית למטופל/ת קיים/ת</label>` : ''}
     ${isEv ? '<p class="note">אירוע שאינו טיפול: מוצג ביומן באפור, ולא נספר בסיכומים, במספור המפגשים ובתשלומים.</p>' : ''}
     ${mode === 'series' ? '<p class="note">השינויים יחולו על כל הפגישות בסדרה.</p>' : ''}
+    ${mode === 'following' ? '<p class="note">השינויים יחולו על הפגישה הזו ועל כל הפגישות שאחריה בסדרה. הפגישות הקודמות יישארו כמו שהן. אם משנים את התאריך, הסדרה תעבור ליום החדש.</p>' : ''}
     ${!editing ? `<div class="field"><label>יומן</label><select id="fCal">${cals.map(c => `<option value="${esc(c.id)}" ${c.id === defCal ? 'selected' : ''}>${esc(calName(c))}${c.primary ? ' (ראשי)' : ''}</option>`).join('')}</select></div>` : ''}
     <div class="field"><label>${isEv ? 'כותרת' : isClient ? 'מטופל/ת חדש/ה' : 'מטופל/ת'}</label><input type="text" id="fName" ${purpose === 'session' ? 'list="fNames"' : ''} placeholder="${isEv ? 'למשל: ישיבת צוות, השתלמות, הדרכה…' : 'שם המטופל/ת'}" value="${esc(editing ? ev.summary || '' : '')}">
       ${purpose === 'session' ? `<datalist id="fNames">${names.map(n => `<option value="${esc(n)}">`).join('')}</datalist>` : ''}</div>
@@ -3791,7 +3836,7 @@ function showForm({ start = null, ev = null, mode = 'new', master = null, purpos
       if (firstNo && !(wk && wk.checked)) pr.session_no = String(firstNo);
       if (Object.keys(pr).length) body.extendedProperties = { private: pr };
     }
-    else if (mode === 'series') body.extendedProperties = { private: { price: price ? String(price) : '' } };
+    else if (mode === 'series' || mode === 'following') body.extendedProperties = { private: { price: price ? String(price) : '' } };
     else body.extendedProperties = { private: { ...props(ev), price: price ? String(price) : '' } };
     if (!editing || remTouched) { const m = Number($('#fRem', sh).value); body.reminders = { useDefault: false, overrides: m > 0 ? [{ method: 'popup', minutes: m }] : [] }; }
     const c = cnt ? Number(cnt.value) : 0;
@@ -3843,6 +3888,7 @@ function showForm({ start = null, ev = null, mode = 'new', master = null, purpos
         }
       }
       else if (mode === 'series') await G.updateSeries(ev._calendar_id, ev.recurringEventId, body, tz, hasGuests(ev));
+      else if (mode === 'following') await G.splitSeries(ev, body, tz, hasGuests(ev));
       else await G.patch(ev._calendar_id, ev.id, body, hasGuests(ev));
       closeSheet(); toast(editing ? 'השינויים נשמרו' : isEv ? `נוסף אירוע: ${name}` : `נוספה פגישה: ${name}`);
       if (!editing && !isEv) {
@@ -3880,8 +3926,18 @@ async function editEvent(ev) {
   let mode = 'single';
   if (ev.recurringEventId) {
     const scope = await choose('עריכת פגישה', 'זו פגישה קבועה. על מה להחיל את השינוי?',
-      [{ label: 'רק הפגישה הזו', value: 'one' }, { label: 'כל הפגישות בסדרה', value: 'all' }]);
+      [{ label: 'רק הפגישה הזו', value: 'one' }, { label: 'הפגישה הזו וכל הבאות אחריה', value: 'following' }, { label: 'כל הפגישות בסדרה', value: 'all' }]);
     if (!scope) { showDetails(ev); return; }
+    if (scope === 'following') {
+      busy(true);
+      try {
+        const master = await G.get(ev._calendar_id, ev.recurringEventId);
+        const o = ev.originalStartTime || ev.start, ms = master.start || {};
+        const first = sameDay(o.dateTime ? new Date(o.dateTime) : parseDateOnly(o.date), ms.dateTime ? new Date(ms.dateTime) : parseDateOnly(ms.date));
+        showForm({ ev, mode: first ? 'series' : 'following', master });  // מהפגישה הראשונה = כל הסדרה
+      } catch (e) { handleErr(e); } finally { busy(false); }
+      return;
+    }
     if (scope === 'all') {
       busy(true);
       try { const master = await G.get(ev._calendar_id, ev.recurringEventId); showForm({ ev, mode: 'series', master }); }
@@ -4056,9 +4112,9 @@ const Mock = {
     for (const m of Object.values(this.data.masters)) {
       if (!m.recurrence) { const t = evTimes(m); if (t.s < end && t.e > start && !this.data.deleted.has(m.id)) out.push(JSON.parse(JSON.stringify(m))); continue; }
       const info = rruleInfo(m.recurrence); const t0 = evTimes(m);
-      const count = info.count || 200;
+      const count = info.count || 200, until = info.until ? new Date(info.until.replace(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/, '$1-$2-$3T$4:$5:$6Z')) : null;
       for (let k = 0; k < count; k++) {
-        const s = addDays(t0.s, 7 * info.interval * k); if (s >= end) break;
+        const s = addDays(t0.s, 7 * info.interval * k); if (s >= end || (until && s > until)) break;
         const id = m.id + '_' + isoDate(s).replace(/-/g, '');
         if (this.data.deleted.has(id)) continue;
         let inst = this.data.overrides[id];
@@ -4085,6 +4141,17 @@ const Mock = {
     const evId = parts[4];
     if (method === 'GET' && parts[5] === 'instances') {
       const m = this.data.masters[evId]; if (!m) return { items: [] };
+      if (p.get('timeMin')) {
+        const from = new Date(p.get('timeMin')), info = rruleInfo(m.recurrence), t0 = evTimes(m), out = [];
+        for (let k = 0; k < (info.count || 60); k++) {
+          const s = addDays(t0.s, 7 * info.interval * k), id = m.id + '_' + isoDate(s).replace(/-/g, '');
+          if (s < from) continue;
+          if (info.until && s > new Date(info.until.replace(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/, '$1-$2-$3T$4:$5:$6Z'))) break;
+          if (this.data.deleted.has(id)) { if (p.get('showDeleted')) out.push({ id, status: 'cancelled', recurringEventId: m.id, originalStartTime: { dateTime: localStr(s) } }); continue; }
+          const inst = this.find(id); if (inst) out.push({ ...inst, originalStartTime: { dateTime: localStr(s) } });
+        }
+        return { items: out };
+      }
       const t0 = evTimes(m); return { items: this.expand(t0.s, addDays(t0.s, 1)).filter(e => e.recurringEventId === evId).slice(0, 1) };
     }
     if (method === 'GET' && !evId) return { items: this.expand(new Date(p.get('timeMin')), new Date(p.get('timeMax'))) };
